@@ -1,0 +1,1626 @@
+#!/usr/bin/env python3
+"""Initialize, list, check, inspect, pause, resume, or archive dev-review-loop projects."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from handoff_contract import ACTIVE_STATES, duplicate_active, issued_digest, load_handoffs, load_verification, public_record, return_digest, select_task, validate_contract, valid_handoff_id
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+    import msvcrt
+
+
+SCHEMA = "6"
+PROJECT_REGISTRY_SCHEMA = 1
+RULES_START = f"<!-- dev-review-loop:rules:start schema={SCHEMA} -->"
+RULES_END = "<!-- dev-review-loop:rules:end -->"
+REGISTRY_MARKER = f"<!-- dev-review-loop:registry schema={SCHEMA} -->"
+UNIT_PATTERN = re.compile(r"^## Unit: `([a-z0-9]+(?:-[a-z0-9]+)*)`$")
+FIELD_PATTERN = re.compile(r"^- ([A-Za-z ]+): (.+)$")
+ROUND_NAME_PATTERN = re.compile(r"^TODOs-(.+)-round([1-9][0-9]*)\.md$")
+DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
+FIELDS = (
+    "State",
+    "Phase",
+    "Deployment mode",
+    "Round",
+    "Current input",
+    "Authoritative inputs",
+    "Input revision",
+    "Implementation scope",
+    "Dependencies",
+    "Blocker type",
+    "Blockers",
+    "Resume condition",
+    "Disposition",
+    "Final review",
+    "Final revision",
+    "Final evidence",
+)
+PHASES = {"plan", "execution", "verification", "iteration"}
+DEPLOYMENT_MODES = {"source-first", "not-applicable"}
+UNIT_STATES = {"pending", "active", "paused", "blocked", "deferred", "complete"}
+ITEM_STATUSES = {"pending", "in_progress", "blocked", "resolved", "ignored"}
+CHECKLIST_STATUSES = {"pending", "pass", "fail", "blocked", "not_applicable", "waived"}
+CHECKLIST_TERMINAL = {"pass", "not_applicable", "waived"}
+REVIEWS = {"pending", "clean"}
+BLOCKER_TYPES = {"none", "unit", "shared", "external", "decision"}
+TARGETS = {"implementation", "input", "external"}
+INPUT_HEADER = ["ID", "Task", "Light check", "Status", "Evidence", "Disposition"]
+CHECKLIST_HEADER = [
+    "ID",
+    "Source",
+    "Criterion",
+    "Check",
+    "Target",
+    "Status",
+    "Evidence",
+    "Revision",
+    "Failures",
+    "Disposition",
+]
+DECISION_MARKER = "<!-- dev-review-loop:decisions schema=6 -->"
+DECISION_HEADER = ["ID", "Unit", "Checklist", "Failures", "Question", "Evidence", "Status"]
+ROUND_HEADER = [
+    "ID",
+    "Expected",
+    "Actual",
+    "Scope",
+    "Evidence",
+    "Checklist",
+    "Light check",
+    "Status",
+    "Resolution evidence",
+    "Disposition",
+]
+HEAVY_CHECK_PATTERN = re.compile(
+    r"(?:\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|\bcargo\s+test\b|\bgo\s+test\s+\.\/\.\.\.(?:\s|$)|\bdotnet\s+test\b|\bmvn(?:w)?\s+test\b|\bgradle(?:w)?\s+test\b|\bplaywright\b|\be2e\b|\bcypress\b|\bintegration(?:[-_ ]?test)?\b|\bfull[-_ ]?regression\b)",
+    re.IGNORECASE,
+)
+IGNORED_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".cache"}
+
+
+@dataclass(frozen=True)
+class Issue:
+    path: Path
+    line: int
+    code: str
+    message: str
+
+
+@dataclass
+class Unit:
+    identifier: str
+    line: int
+    fields: dict[str, tuple[str, int]]
+
+
+def clean_value(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value.startswith("`") and value.endswith("`"):
+        return value[1:-1].strip()
+    return value
+
+
+def is_none(value: str) -> bool:
+    return clean_value(value).lower() == "none"
+
+
+def valid_disposition(value: str) -> bool:
+    parts = {}
+    for item in clean_value(value).split(";"):
+        key, separator, content = item.partition("=")
+        if separator:
+            parts[key.strip().lower()] = content.strip()
+    return all(parts.get(key) and not is_none(parts[key]) for key in ("source", "reason", "evidence"))
+
+
+def valid_decision_evidence(value: str) -> bool:
+    parts = {}
+    for item in clean_value(value).split(";"):
+        key, separator, content = item.partition("=")
+        if separator:
+            parts[key.strip().lower()] = content.strip()
+    return all(parts.get(key) and not is_none(parts[key]) for key in ("source", "decision", "evidence"))
+
+
+def read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def unit_file(root: Path, unit: Unit, filename: str) -> Path:
+    current = root / filename
+    archived = root / "archive" / unit.identifier / filename
+    return current if current.is_file() else archived
+
+
+def add_issue(issues: list[Issue], path: Path, line: int, code: str, message: str) -> None:
+    issues.append(Issue(path, max(1, line), code, message))
+
+
+def canonical_template() -> str:
+    template_path = Path(__file__).resolve().parents[1] / "docs" / "AGENTS-REVIEW-LOOP.md"
+    if not template_path.is_file():
+        raise FileNotFoundError(f"canonical rules template not found: {template_path}")
+    return read_text(template_path).strip()
+
+
+def managed_rules() -> str:
+    return f"{RULES_START}\n{canonical_template()}\n{RULES_END}"
+
+
+def atomic_write(path: Path, content: str) -> None:
+    # 临时文件与目标位于同一目录，确保替换保持原子性。
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary_path = Path(temporary)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+@contextmanager
+def locked_file(path: Path):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(fd, "r+b", buffering=0) as lock:
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            if os.fstat(lock.fileno()).st_size == 0:
+                lock.write(b"\0")
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            else:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def project_registry_path() -> Path:
+    override = os.environ.get("DEV_REVIEW_LOOP_STATE_DIR")
+    if override:
+        state_root = Path(override).expanduser()
+    else:
+        codex_root = Path(os.environ.get("CODEX_HOME", Path(__file__).resolve().parents[3])).expanduser()
+        state_root = codex_root / "state" / "dev-review-loop"
+    return state_root / "projects.json"
+
+
+def handoff_anchor_path(root: Path, handoff_id: str) -> Path:
+    state_root = project_registry_path().parent.resolve()
+    project_root = root.resolve()
+    if state_root == project_root or state_root.is_relative_to(project_root):
+        raise ValueError("authority state directory must be outside the managed project")
+    project_key = hashlib.sha256(str(root.resolve()).encode()).hexdigest()
+    return state_root / "handoffs" / project_key / f"{handoff_id}.json"
+
+
+def canonical_payload_digest(payload: object) -> str:
+    data = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return f"sha256:{hashlib.sha256(data).hexdigest()}"
+
+
+def issued_history_digest(record: dict[str, object]) -> str:
+    history = record.get("state_history")
+    first = history[0] if isinstance(history, list) and history else None
+    return canonical_payload_digest([first])
+
+
+def worktree_dirty_paths(root: Path) -> list[str]:
+    result = subprocess.run(
+        ["git", "-C", str(root), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode:
+        raise ValueError("project requires a readable Git worktree")
+    paths: list[str] = []
+    entries = result.stdout.split("\0")
+    index = 0
+    while index < len(entries) and entries[index]:
+        entry = entries[index]
+        status = entry[:2]
+        paths.append(entry[3:])
+        if "R" in status or "C" in status:
+            index += 1
+            if index < len(entries) and entries[index]:
+                paths.append(entries[index])
+        index += 1
+    return sorted(set(paths))
+
+
+def handoff_infrastructure_paths(record: dict[str, object]) -> set[str]:
+    handoff_id = str(record.get("handoff_id", ""))
+    return {f"handoffs/{handoff_id}.json", f"handoffs/verifications/{handoff_id}.json"}
+
+
+def handoff_anchor_errors(root: Path, record: dict[str, object], verification: dict[str, object] | None) -> list[str]:
+    handoff_id = record.get("handoff_id")
+    if not valid_handoff_id(handoff_id):
+        return ["handoff authority anchor cannot resolve an unsafe handoff_id"]
+    path = handoff_anchor_path(root, handoff_id)
+    if not path.is_file():
+        return ["handoff is not sealed in the out-of-project authority store"]
+    anchor = json.loads(read_text(path))
+    errors: list[str] = []
+    expected = {
+        "framework": "dev-review-loop",
+        "project_path": str(root.resolve()),
+        "handoff_id": handoff_id,
+        "issued_digest": record.get("issued_digest"),
+        "issued_history_digest": issued_history_digest(record),
+    }
+    if not isinstance(anchor, dict) or any(anchor.get(key) != value for key, value in expected.items()):
+        errors.append("sealed handoff authority differs from the project record")
+    if record.get("handoff_state") == "verified":
+        if verification is None or anchor.get("verification_digest") != canonical_payload_digest(verification):
+            errors.append("verification receipt is not sealed in the out-of-project authority store")
+        if anchor.get("state_history_digest") != canonical_payload_digest(record.get("state_history")):
+            errors.append("verified state history differs from the sealed authority")
+    dirty = [path for path in worktree_dirty_paths(root) if path not in handoff_infrastructure_paths(record)]
+    if dirty:
+        errors.append("worktree contains unsealed changes outside handoff infrastructure: " + ", ".join(dirty))
+    return errors
+
+
+def seal_handoff(root: Path, unit_id: str) -> int:
+    records, load_errors = load_handoffs(root)
+    selected = select_task(records, unit_id)
+    active_selected = [record for record in selected if record.get("handoff_state") in ACTIVE_STATES]
+    if active_selected:
+        selected = active_selected
+    elif selected:
+        selected = [max(selected, key=lambda record: str(record.get("issued_at", "")))]
+    if load_errors or len(selected) != 1:
+        for error in load_errors:
+            print(f"handoff: {error}", file=sys.stderr)
+        print(f"dev-review-loop: expected exactly one handoff for unit {unit_id}; found {len(selected)}", file=sys.stderr)
+        return 1
+    record = selected[0]
+    verification, _ = load_verification(root, record)
+    errors = review_handoff_errors(root, record, duplicate_active(records), require_anchor=False)
+    if errors:
+        for error in errors:
+            print(f"handoff: {error}", file=sys.stderr)
+        return 1
+    dirty = [path for path in worktree_dirty_paths(root) if path not in handoff_infrastructure_paths(record)]
+    if dirty:
+        print("dev-review-loop: seal requires a clean project worktree outside handoff infrastructure: " + ", ".join(dirty), file=sys.stderr)
+        return 1
+    handoff_id = str(record["handoff_id"])
+    path = handoff_anchor_path(root, handoff_id)
+    expected_anchor: dict[str, object] = {
+        "framework": "dev-review-loop",
+        "project_path": str(root.resolve()),
+        "handoff_id": handoff_id,
+        "issued_digest": record["issued_digest"],
+        "issued_history_digest": issued_history_digest(record),
+    }
+    if record.get("handoff_state") not in {"issued", "verified"}:
+        print("dev-review-loop: seal requires an issued or verified handoff", file=sys.stderr)
+        return 1
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        path.parent.chmod(0o700)
+    with locked_file(path.with_suffix(".lock")):
+        if path.exists():
+            anchor = json.loads(read_text(path))
+            if not isinstance(anchor, dict) or any(anchor.get(key) != value for key, value in expected_anchor.items()):
+                print("dev-review-loop: existing sealed authority is immutable and differs from this handoff", file=sys.stderr)
+                return 1
+        else:
+            anchor = expected_anchor.copy()
+        if record.get("handoff_state") == "verified" and verification is not None:
+            verification_digest = canonical_payload_digest(verification)
+            if anchor.get("verification_digest") not in (None, verification_digest):
+                print("dev-review-loop: existing sealed verification is immutable and differs from this receipt", file=sys.stderr)
+                return 1
+            anchor["verification_digest"] = verification_digest
+            anchor["state_history_digest"] = canonical_payload_digest(record.get("state_history"))
+        atomic_write(path, json.dumps(anchor, indent=2, sort_keys=True) + "\n")
+    print(f"Sealed handoff authority: {handoff_id}")
+    return 0
+
+
+def load_project_registry() -> list[dict[str, str]]:
+    path = project_registry_path()
+    if not path.exists():
+        return []
+    payload = json.loads(read_text(path))
+    if not isinstance(payload, dict) or payload.get("schema") != PROJECT_REGISTRY_SCHEMA:
+        raise ValueError(f"invalid project registry schema: {path}")
+    projects = payload.get("projects")
+    if not isinstance(projects, list):
+        raise ValueError(f"invalid project registry projects: {path}")
+    normalized: list[dict[str, str]] = []
+    for project in projects:
+        if not isinstance(project, dict) or not isinstance(project.get("path"), str) or not isinstance(project.get("schema"), str):
+            raise ValueError(f"invalid project registry entry: {path}")
+        normalized.append({"path": project["path"], "schema": project["schema"]})
+    return normalized
+
+
+def detect_project_schema(root: Path) -> str:
+    if not root.is_dir():
+        return "unavailable"
+    texts = []
+    for name in ("AGENTS.md", "TODOs.md"):
+        path = root / name
+        if path.is_file():
+            texts.append(read_text(path))
+    versions = {
+        match.group(1)
+        for content in texts
+        for match in re.finditer(r"dev-review-loop:(?:rules:start|registry) schema=([0-9]+)", content)
+    }
+    return versions.pop() if len(versions) == 1 else "unknown"
+
+
+def register_project(root: Path) -> None:
+    path = project_registry_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with locked_file(path.with_suffix(".lock")):
+        projects = load_project_registry()
+        resolved = str(root.resolve())
+        entry = {"path": resolved, "schema": detect_project_schema(root)}
+        projects = [project for project in projects if project["path"] != resolved]
+        projects.append(entry)
+        projects.sort(key=lambda project: project["path"])
+        atomic_write(path, json.dumps({"schema": PROJECT_REGISTRY_SCHEMA, "projects": projects}, indent=2) + "\n")
+
+
+def list_projects() -> int:
+    projects = load_project_registry()
+    print("Dev Review Loop projects:")
+    if not projects:
+        print("- none")
+        return 0
+    for project in projects:
+        root = Path(project["path"])
+        schema = detect_project_schema(root)
+        status_value = "stale/unavailable" if schema == "unavailable" else "available"
+        print(f'- {project["path"]}: schema={schema}, status={status_value}')
+        if status_value != "available":
+            print(f"  cleanup: remove this exact path from {project_registry_path()} after manual verification")
+    return 0
+
+
+def split_row(line: str) -> list[str]:
+    body = line.strip()
+    if not body.startswith("|") or not body.endswith("|"):
+        return []
+    cells = re.split(r"(?<!\\)\|", body[1:-1])
+    return [cell.replace("\\|", "|").strip() for cell in cells]
+
+
+def parse_table(
+    path: Path,
+    lines: list[str],
+    marker: str,
+    header: list[str],
+    issues: list[Issue],
+    marker_code: str,
+) -> list[tuple[list[str], int]]:
+    marker_lines = [index for index, line in enumerate(lines) if line.strip() == marker]
+    if len(marker_lines) != 1:
+        add_issue(issues, path, 1, marker_code, f"expected exactly one marker: {marker}")
+        return []
+    index = marker_lines[0] + 1
+    while index < len(lines) and not lines[index].strip():
+        index += 1
+    if index >= len(lines) or split_row(lines[index]) != header:
+        add_issue(issues, path, index + 1, "DRL202", f"expected table header: {' | '.join(header)}")
+        return []
+    index += 1
+    if index >= len(lines) or not all(
+        re.fullmatch(r":?-{3,}:?", cell) for cell in split_row(lines[index])
+    ):
+        add_issue(issues, path, index + 1, "DRL203", "expected Markdown table separator")
+        return []
+    rows: list[tuple[list[str], int]] = []
+    for row_index in range(index + 1, len(lines)):
+        if not lines[row_index].strip():
+            if rows:
+                break
+            continue
+        cells = split_row(lines[row_index])
+        if not cells:
+            break
+        if len(cells) != len(header):
+            add_issue(issues, path, row_index + 1, "DRL204", "table row has the wrong column count")
+            continue
+        rows.append((cells, row_index + 1))
+    return rows
+
+
+def field_value(unit: Unit, name: str) -> str:
+    return unit.fields.get(name, ("", unit.line))[0]
+
+
+def field_line(unit: Unit, name: str) -> int:
+    return unit.fields.get(name, ("", unit.line))[1]
+
+
+def is_archived_unit(root: Path, unit: Unit) -> bool:
+    archive = root / "archive" / unit.identifier
+    return (archive / f"TODOs-{unit.identifier}.md").is_file() and (archive / f"CHECKLIST-{unit.identifier}.md").is_file()
+
+
+def parse_json_list(unit: Unit, field: str, path: Path, issues: list[Issue]) -> list[str]:
+    value = field_value(unit, field)
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        add_issue(issues, path, field_line(unit, field), "DRL120", f'unit "{unit.identifier}" {field.lower()} must be a JSON array')
+        return []
+    if not isinstance(parsed, list) or any(not isinstance(item, str) or not item for item in parsed):
+        add_issue(issues, path, field_line(unit, field), "DRL120", f'unit "{unit.identifier}" {field.lower()} must be a JSON string array')
+        return []
+    if len(parsed) != len(set(parsed)):
+        add_issue(issues, path, field_line(unit, field), "DRL121", f'unit "{unit.identifier}" {field.lower()} contains duplicates')
+    return parsed
+
+
+def valid_relative_path(value: str) -> bool:
+    path = PurePosixPath(value)
+    return bool(value) and not path.is_absolute() and value != "." and ".." not in path.parts
+
+
+def validate_specs(
+    root: Path,
+    unit: Unit,
+    field: str,
+    specs: list[str],
+    issues: list[Issue],
+    allow_external_version: bool,
+) -> None:
+    for spec in specs:
+        if spec.startswith("path:"):
+            relative = spec[5:]
+            if not valid_relative_path(relative):
+                add_issue(issues, root / "TODOs.md", field_line(unit, field), "DRL122", f'unit "{unit.identifier}" has invalid path scope "{spec}"')
+            elif not (root / relative).exists() and not (root / relative).is_symlink():
+                add_issue(issues, root / "TODOs.md", field_line(unit, field), "DRL123", f'unit "{unit.identifier}" references missing path "{relative}"')
+        elif spec.startswith("external:"):
+            identifier = spec[9:]
+            if not identifier or (allow_external_version and "@" not in identifier):
+                requirement = "versioned external input" if allow_external_version else "external scope"
+                add_issue(issues, root / "TODOs.md", field_line(unit, field), "DRL124", f'unit "{unit.identifier}" has invalid {requirement} "{spec}"')
+        else:
+            add_issue(issues, root / "TODOs.md", field_line(unit, field), "DRL125", f'unit "{unit.identifier}" has unsupported {field.lower()} entry "{spec}"')
+
+
+def git_files(root: Path, relative: str) -> list[Path] | None:
+    result = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", relative],
+        check=False,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        return None
+    return [root / item.decode("utf-8", "surrogateescape") for item in result.stdout.split(b"\0") if item]
+
+
+def filesystem_files(path: Path) -> list[Path]:
+    if path.is_symlink() or path.is_file():
+        return [path]
+    if not path.is_dir():
+        return []
+    return [
+        item
+        for item in path.rglob("*")
+        if (item.is_file() or item.is_symlink()) and not any(part in IGNORED_DIRS for part in item.relative_to(path).parts)
+    ]
+
+
+def digest_specs(root: Path, specs: list[str]) -> str:
+    digest = hashlib.sha256()
+    files: set[Path] = set()
+    for spec in specs:
+        digest.update(f"spec\0{spec}\0".encode())
+        if not spec.startswith("path:"):
+            continue
+        relative = spec[5:]
+        candidates = git_files(root, relative)
+        if candidates is None:
+            candidates = filesystem_files(root / relative)
+        files.update(candidates)
+    for path in sorted(files, key=lambda item: item.relative_to(root).as_posix()):
+        relative = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            digest.update(f"link\0{relative}\0{os.readlink(path)}\0".encode())
+        elif path.is_file():
+            digest.update(f"file\0{relative}\0".encode())
+            digest.update(path.read_bytes())
+            digest.update(b"\0")
+    return f"sha256:{digest.hexdigest()}"
+
+
+def check_agents(root: Path, issues: list[Issue]) -> None:
+    path = root / "AGENTS.md"
+    if not path.is_file():
+        add_issue(issues, path, 1, "DRL001", "missing project AGENTS.md")
+        return
+    text = read_text(path)
+    if any(marker in text for marker in ("dev-mvp-spec:rules:start", "dev-mvp-spec:workspace", "dev-mvp-spec:implementation:start")):
+        add_issue(issues, path, 1, "DRL900", "framework-conflict: dev-mvp-spec already manages this project; review-loop may return reports only")
+        return
+    if re.search(r"dev-review-loop:rules:start schema=[1-5]", text):
+        add_issue(issues, path, 1, "DRL000", "older schema requires $dev-review-loop --migrate <project-path>")
+        return
+    if text.count(RULES_START) != 1 or text.count(RULES_END) != 1:
+        add_issue(issues, path, 1, "DRL002", f"expected exactly one schema {SCHEMA} managed rules block")
+        return
+    start = text.index(RULES_START)
+    end = text.index(RULES_END, start) + len(RULES_END)
+    if text[start:end].strip() != managed_rules():
+        add_issue(issues, path, text[:start].count("\n") + 1, "DRL003", "managed rules block differs from the canonical template")
+
+
+def parse_registry(root: Path, issues: list[Issue]) -> dict[str, Unit]:
+    path = root / "TODOs.md"
+    if not path.is_file():
+        add_issue(issues, path, 1, "DRL100", "missing global TODOs.md registry")
+        return {}
+    lines = read_text(path).splitlines()
+    if any(re.search(r"dev-review-loop:registry schema=[1-5]", line) for line in lines):
+        add_issue(issues, path, 1, "DRL000", "older schema requires $dev-review-loop --migrate <project-path>")
+        return {}
+    markers = [index for index, line in enumerate(lines) if line.strip() == REGISTRY_MARKER]
+    if len(markers) != 1:
+        add_issue(issues, path, 1, "DRL101", f"expected exactly one registry marker: {REGISTRY_MARKER}")
+        return {}
+    units: dict[str, Unit] = {}
+    current: Unit | None = None
+    for index, line in enumerate(lines):
+        match = UNIT_PATTERN.fullmatch(line.strip())
+        if match:
+            identifier = match.group(1)
+            if identifier in units:
+                add_issue(issues, path, index + 1, "DRL102", f'duplicate unit "{identifier}"')
+            current = Unit(identifier, index + 1, {})
+            units.setdefault(identifier, current)
+            continue
+        field = FIELD_PATTERN.fullmatch(line.strip())
+        if current and field and field.group(1) in FIELDS:
+            name, value = field.groups()
+            if name in current.fields:
+                add_issue(issues, path, index + 1, "DRL103", f'duplicate field "{name}" in unit "{current.identifier}"')
+            else:
+                current.fields[name] = (clean_value(value), index + 1)
+    for unit in units.values():
+        for field in FIELDS:
+            if field not in unit.fields:
+                add_issue(issues, path, unit.line, "DRL104", f'unit "{unit.identifier}" is missing field "{field}"')
+    return units
+
+
+def validate_decision_board(root: Path, units: dict[str, Unit], issues: list[Issue]) -> dict[tuple[str, str], tuple[bool, int]]:
+    path = root / "TODOs.md"
+    lines = read_text(path).splitlines() if path.is_file() else []
+    marker_lines = [index for index, line in enumerate(lines) if line.strip() == DECISION_MARKER]
+    if len(marker_lines) != 1:
+        add_issue(issues, path, 1, "DRL140", f"expected exactly one decision board marker: {DECISION_MARKER}")
+        return {}
+    rows = parse_table(path, lines[marker_lines[0]:], DECISION_MARKER, DECISION_HEADER, issues, "DRL141")
+    seen: set[str] = set()
+    open_items: set[tuple[str, str]] = set()
+    linked_items: dict[tuple[str, str], tuple[bool, int]] = {}
+    for cells, line in rows:
+        decision, unit, checklist, failures, question, evidence, status = cells
+        key = (unit, checklist)
+        if not decision or decision in seen or unit not in units or not re.fullmatch(r"C[0-9]{3}", checklist):
+            add_issue(issues, path, line, "DRL142", "decision row has duplicate ID or invalid unit/checklist reference")
+        seen.add(decision)
+        if not failures.isdigit() or int(failures) < 5 or not question or is_none(evidence) or status not in {"pending", "resolved"}:
+            add_issue(issues, path, line, "DRL143", f'decision "{decision}" requires failures >= 5, question, evidence, and valid status')
+        if unit in units:
+            checklist_path = unit_file(root, units[unit], f"CHECKLIST-{unit}.md")
+            checklist_marker = f"<!-- dev-review-loop:checklist unit={unit} schema={SCHEMA} -->"
+            checklist_rows = parse_table(checklist_path, read_text(checklist_path).splitlines(), checklist_marker, CHECKLIST_HEADER, [], "DRL201")
+            matches = [row for row, _ in checklist_rows if row[0] == checklist]
+            if len(matches) != 1:
+                add_issue(issues, path, line, "DRL145", f'decision "{decision}" must reference exactly one Checklist entry')
+            elif status == "pending" and (matches[0][5] != "blocked" or matches[0][8] != failures):
+                add_issue(issues, path, line, "DRL145", f'pending decision "{decision}" must match a blocked Checklist entry with the same failure count')
+            elif status == "resolved" and (
+                not failures.isdigit()
+                or not matches[0][8].isdigit()
+                or int(matches[0][8]) < int(failures)
+                or not valid_decision_evidence(evidence)
+            ):
+                add_issue(issues, path, line, "DRL145", f'resolved decision "{decision}" requires recorded decision evidence and a current failure count at least as high')
+        if status == "pending":
+            if key in open_items:
+                add_issue(issues, path, line, "DRL144", f"duplicate open decision for {unit}/{checklist}")
+            open_items.add(key)
+            linked_items[key] = (True, int(failures) if failures.isdigit() else 0)
+        elif key not in linked_items or not linked_items[key][0]:
+            previous = linked_items.get(key, (False, 0))
+            linked_items[key] = (False, max(previous[1], int(failures)) if failures.isdigit() else previous[1])
+    if len(open_items) > 3:
+        add_issue(issues, path, marker_lines[0] + 1, "DRL146", f"goal blocked: {len(open_items)} unresolved human decisions exceed the limit of 3")
+    for unit in units.values():
+        if field_value(unit, "State") == "blocked" and field_value(unit, "Blocker type") == "decision":
+            if not any(key[0] == unit.identifier for key in open_items):
+                add_issue(issues, path, field_line(unit, "State"), "DRL147", f'decision-blocked unit "{unit.identifier}" has no pending human decision')
+    return linked_items
+
+
+def validate_registry(
+    root: Path,
+    units: dict[str, Unit],
+    issues: list[Issue],
+    selected: set[str],
+) -> tuple[dict[str, int], dict[str, list[str]], dict[str, list[str]], dict[str, str], dict[str, str]]:
+    path = root / "TODOs.md"
+    rounds: dict[str, int] = {}
+    inputs: dict[str, list[str]] = {}
+    scopes: dict[str, list[str]] = {}
+    input_digests: dict[str, str] = {}
+    scope_digests: dict[str, str] = {}
+    for unit in units.values():
+        if unit.identifier not in selected:
+            continue
+        state = field_value(unit, "State")
+        phase = field_value(unit, "Phase")
+        deployment_mode = field_value(unit, "Deployment mode")
+        review = field_value(unit, "Final review")
+        blocker_type = field_value(unit, "Blocker type")
+        if state not in UNIT_STATES:
+            add_issue(issues, path, field_line(unit, "State"), "DRL105", f'unit "{unit.identifier}" has invalid state "{state}"')
+        if phase not in PHASES:
+            add_issue(issues, path, field_line(unit, "Phase"), "DRL131", f'unit "{unit.identifier}" has invalid phase "{phase}"')
+        if deployment_mode not in DEPLOYMENT_MODES:
+            add_issue(issues, path, field_line(unit, "Deployment mode"), "DRL135", f'unit "{unit.identifier}" has invalid deployment mode "{deployment_mode}"')
+        if state == "pending" and phase != "plan":
+            add_issue(issues, path, field_line(unit, "Phase"), "DRL133", f'pending unit "{unit.identifier}" must be in plan phase')
+        if state == "complete" and phase != "verification":
+            add_issue(issues, path, field_line(unit, "Phase"), "DRL134", f'complete unit "{unit.identifier}" must be in verification phase')
+        if review not in REVIEWS:
+            add_issue(issues, path, field_line(unit, "Final review"), "DRL106", f'unit "{unit.identifier}" has invalid final review "{review}"')
+        if blocker_type not in BLOCKER_TYPES:
+            add_issue(issues, path, field_line(unit, "Blocker type"), "DRL126", f'unit "{unit.identifier}" has invalid blocker type "{blocker_type}"')
+        try:
+            round_number = int(field_value(unit, "Round"))
+            if round_number < 1:
+                raise ValueError
+            rounds[unit.identifier] = round_number
+        except ValueError:
+            add_issue(issues, path, field_line(unit, "Round"), "DRL107", f'unit "{unit.identifier}" has invalid round')
+            continue
+        expected_input = f"TODOs-{unit.identifier}.md" if round_number == 1 else f"TODOs-{unit.identifier}-round{round_number - 1}.md"
+        if field_value(unit, "Current input") != expected_input:
+            add_issue(issues, path, field_line(unit, "Current input"), "DRL108", f'unit "{unit.identifier}" current input must be "{expected_input}"')
+        unit_inputs = parse_json_list(unit, "Authoritative inputs", path, issues)
+        unit_scopes = parse_json_list(unit, "Implementation scope", path, issues)
+        dependencies = parse_json_list(unit, "Dependencies", path, issues)
+        inputs[unit.identifier] = unit_inputs
+        scopes[unit.identifier] = unit_scopes
+        validate_specs(root, unit, "Authoritative inputs", unit_inputs, issues, True)
+        validate_specs(root, unit, "Implementation scope", unit_scopes, issues, False)
+        if not unit_inputs:
+            add_issue(issues, path, field_line(unit, "Authoritative inputs"), "DRL109", f'unit "{unit.identifier}" requires authoritative inputs')
+        if not unit_scopes:
+            add_issue(issues, path, field_line(unit, "Implementation scope"), "DRL109", f'unit "{unit.identifier}" requires implementation scope')
+        current_input_digest = digest_specs(root, unit_inputs)
+        current_scope_digest = digest_specs(root, unit_scopes)
+        input_digests[unit.identifier] = current_input_digest
+        scope_digests[unit.identifier] = current_scope_digest
+        recorded_input = field_value(unit, "Input revision")
+        if not DIGEST_PATTERN.fullmatch(recorded_input) or recorded_input != current_input_digest:
+            add_issue(issues, path, field_line(unit, "Input revision"), "DRL127", f'unit "{unit.identifier}" input revision is stale; current={current_input_digest}')
+        blockers = field_value(unit, "Blockers")
+        resume = field_value(unit, "Resume condition")
+        disposition = field_value(unit, "Disposition")
+        final_revision = field_value(unit, "Final revision")
+        final_evidence = field_value(unit, "Final evidence")
+        if state == "blocked":
+            if blocker_type == "none" or is_none(blockers) or is_none(resume):
+                add_issue(issues, path, field_line(unit, "Blockers"), "DRL111", f'blocked unit "{unit.identifier}" requires blocker type, blocker, and resume condition')
+        elif blocker_type != "none" or not is_none(blockers) or not is_none(resume):
+            add_issue(issues, path, field_line(unit, "Blockers"), "DRL110", f'non-blocked unit "{unit.identifier}" must clear blocker fields')
+        if state == "deferred" and not valid_disposition(disposition):
+            add_issue(issues, path, field_line(unit, "Disposition"), "DRL112", f'deferred unit "{unit.identifier}" requires a disposition')
+        if review == "clean":
+            if not is_archived_unit(root, unit) and (final_revision != current_scope_digest or is_none(final_evidence)):
+                add_issue(issues, path, field_line(unit, "Final revision"), "DRL128", f'unit "{unit.identifier}" clean review requires current final revision and evidence; current={current_scope_digest}')
+        elif not is_none(final_revision):
+            add_issue(issues, path, field_line(unit, "Final revision"), "DRL129", f'unit "{unit.identifier}" non-clean review must use final revision none')
+        if state == "complete" and review != "clean":
+            add_issue(issues, path, field_line(unit, "Final review"), "DRL114", f'complete unit "{unit.identifier}" requires a clean final review')
+        for dependency in dependencies:
+            if dependency == unit.identifier:
+                add_issue(issues, path, field_line(unit, "Dependencies"), "DRL116", f'unit "{unit.identifier}" depends on itself')
+            elif dependency not in units:
+                add_issue(issues, path, field_line(unit, "Dependencies"), "DRL117", f'unit "{unit.identifier}" references unknown dependency "{dependency}"')
+    validate_dependency_graph(path, units, issues, selected)
+    validate_scope_conflicts(path, units, scopes, issues, selected)
+    return rounds, inputs, scopes, input_digests, scope_digests
+
+
+def dependencies(unit: Unit) -> list[str]:
+    try:
+        parsed = json.loads(field_value(unit, "Dependencies"))
+    except json.JSONDecodeError:
+        return []
+    return parsed if isinstance(parsed, list) else []
+
+
+def dependency_satisfied(unit: Unit) -> bool:
+    state = field_value(unit, "State")
+    return state == "complete" or (state == "deferred" and not is_none(field_value(unit, "Disposition")))
+
+
+def validate_dependency_graph(path: Path, units: dict[str, Unit], issues: list[Issue], selected: set[str]) -> None:
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def visit(identifier: str, trail: list[str]) -> None:
+        if identifier in visiting:
+            add_issue(issues, path, units[identifier].line, "DRL118", f"dependency cycle: {' -> '.join(trail + [identifier])}")
+            return
+        if identifier in visited:
+            return
+        visiting.add(identifier)
+        for dependency in dependencies(units[identifier]):
+            if dependency in units and dependency != identifier:
+                visit(dependency, trail + [identifier])
+        visiting.remove(identifier)
+        visited.add(identifier)
+
+    for identifier in selected:
+        if identifier in units:
+            visit(identifier, [])
+    for identifier in selected:
+        unit = units.get(identifier)
+        if not unit or field_value(unit, "State") not in {"active", "complete"}:
+            continue
+        for dependency in dependencies(unit):
+            if dependency in units and not dependency_satisfied(units[dependency]):
+                add_issue(issues, path, field_line(unit, "Dependencies"), "DRL119", f'unit "{unit.identifier}" has unsatisfied dependency "{dependency}"')
+
+
+def path_scopes(specs: list[str]) -> list[PurePosixPath]:
+    return [PurePosixPath(spec[5:]) for spec in specs if spec.startswith("path:")]
+
+
+def paths_overlap(left: PurePosixPath, right: PurePosixPath) -> bool:
+    return left == right or left in right.parents or right in left.parents
+
+
+def validate_scope_conflicts(path: Path, units: dict[str, Unit], scopes: dict[str, list[str]], issues: list[Issue], selected: set[str]) -> None:
+    active = [unit for unit in units.values() if field_value(unit, "State") == "active"]
+    for index, left in enumerate(active):
+        for right in active[index + 1 :]:
+            if left.identifier not in selected and right.identifier not in selected:
+                continue
+            try:
+                left_specs = scopes.get(left.identifier, json.loads(field_value(left, "Implementation scope")))
+                right_specs = scopes.get(right.identifier, json.loads(field_value(right, "Implementation scope")))
+            except json.JSONDecodeError:
+                continue
+            for left_path in path_scopes(left_specs if isinstance(left_specs, list) else []):
+                for right_path in path_scopes(right_specs if isinstance(right_specs, list) else []):
+                    if paths_overlap(left_path, right_path):
+                        add_issue(issues, path, field_line(left, "Implementation scope"), "DRL130", f'active units "{left.identifier}" and "{right.identifier}" overlap at "{left_path}" and "{right_path}"')
+
+
+def validate_input(root: Path, unit: Unit, issues: list[Issue]) -> tuple[set[str], list[str], int]:
+    path = unit_file(root, unit, f"TODOs-{unit.identifier}.md")
+    if not path.is_file():
+        add_issue(issues, path, 1, "DRL400", f'missing initial input for unit "{unit.identifier}"')
+        return set(), [], 0
+    marker = f"<!-- dev-review-loop:input unit={unit.identifier} schema={SCHEMA} -->"
+    lines = read_text(path).splitlines()
+    rows = parse_table(path, lines, marker, INPUT_HEADER, issues, "DRL401")
+    header_lines = [index for index, line in enumerate(lines, 1) if split_row(line) == INPUT_HEADER]
+    for line_number, line in enumerate(lines, 1):
+        if re.match(r"^\s*- \[[ xX~-]\]", line) or (line_number in header_lines[1:]):
+            add_issue(issues, path, line_number, "DRL408", "initial input contains a second task-state source")
+    identifiers: set[str] = set()
+    statuses: list[str] = []
+    for cells, line in rows:
+        identifier, task, light_check, status, evidence, disposition = cells
+        if not identifier or identifier in identifiers:
+            add_issue(issues, path, line, "DRL402", f'duplicate or empty task ID "{identifier}"')
+        identifiers.add(identifier)
+        if not task or not light_check:
+            add_issue(issues, path, line, "DRL403", f'task "{identifier}" requires task and light check')
+        if HEAVY_CHECK_PATTERN.search(light_check):
+            add_issue(issues, path, line, "DRL409", f'task "{identifier}" assigns a medium/heavy suite to execution; move it to CHECKLIST verification')
+        if status not in ITEM_STATUSES:
+            add_issue(issues, path, line, "DRL404", f'task "{identifier}" has invalid status "{status}"')
+        if status == "resolved" and is_none(evidence):
+            add_issue(issues, path, line, "DRL405", f'resolved task "{identifier}" requires evidence')
+        if status == "ignored" and not valid_disposition(disposition):
+            add_issue(issues, path, line, "DRL406", f'ignored task "{identifier}" requires explicit disposition evidence')
+        statuses.append(status)
+    if field_value(unit, "State") in {"active", "paused", "blocked", "complete"} and not rows:
+        add_issue(issues, path, 1, "DRL407", f'{field_value(unit, "State")} unit "{unit.identifier}" requires tasks')
+    return identifiers, statuses, len(rows)
+
+
+def validate_checklist(
+    root: Path,
+    unit: Unit,
+    issues: list[Issue],
+    input_digest: str,
+    scope_digest: str,
+    decision_items: dict[tuple[str, str], tuple[bool, int]],
+) -> tuple[set[str], list[tuple[str, str, int]], int]:
+    path = unit_file(root, unit, f"CHECKLIST-{unit.identifier}.md")
+    if not path.is_file():
+        add_issue(issues, path, 1, "DRL200", f'missing checklist for unit "{unit.identifier}"')
+        return set(), [], 0
+    marker = f"<!-- dev-review-loop:checklist unit={unit.identifier} schema={SCHEMA} -->"
+    rows = parse_table(path, read_text(path).splitlines(), marker, CHECKLIST_HEADER, issues, "DRL201")
+    identifiers: set[str] = set()
+    sources: list[tuple[str, str, int]] = []
+    for cells, line in rows:
+        identifier, source, criterion, check, target, status, evidence, revision, failures, disposition = cells
+        if not identifier or identifier in identifiers:
+            add_issue(issues, path, line, "DRL205", f'duplicate or empty checklist ID "{identifier}"')
+        identifiers.add(identifier)
+        sources.append((identifier, source, line))
+        if not source or not criterion or not check:
+            add_issue(issues, path, line, "DRL206", f'checklist entry "{identifier}" requires source, criterion, and check')
+        if target not in TARGETS:
+            add_issue(issues, path, line, "DRL207", f'checklist entry "{identifier}" has invalid target "{target}"')
+        if status not in CHECKLIST_STATUSES:
+            add_issue(issues, path, line, "DRL208", f'checklist entry "{identifier}" has invalid status "{status}"')
+        if not failures.isdigit() or int(failures) < 0:
+            add_issue(issues, path, line, "DRL217", f'checklist entry "{identifier}" requires a non-negative failure count')
+        elif int(failures) >= 5:
+            pending_decision, resolved_failures = decision_items.get((unit.identifier, identifier), (False, 0))
+            if pending_decision:
+                if status != "blocked":
+                    add_issue(issues, path, line, "DRL218", f'checklist entry "{identifier}" with a pending decision must remain blocked')
+            elif resolved_failures < int(failures):
+                add_issue(issues, path, line, "DRL218", f'checklist entry "{identifier}" at failure {failures} requires a pending decision or a decision resolved at that failure count')
+            if pending_decision and (field_value(unit, "State") != "blocked" or field_value(unit, "Blocker type") != "decision"):
+                add_issue(issues, root / "TODOs.md", field_line(unit, "State"), "DRL219", f'unit "{unit.identifier}" must be blocked on a decision after its verification batch')
+        if status == "pass":
+            if is_none(evidence):
+                add_issue(issues, path, line, "DRL209", f'passing checklist entry "{identifier}" requires evidence')
+            if target == "external" and not is_none(revision):
+                add_issue(issues, path, line, "DRL210", f'external checklist entry "{identifier}" must use revision none')
+            if target in {"implementation", "input"} and not DIGEST_PATTERN.fullmatch(revision):
+                add_issue(issues, path, line, "DRL211", f'passing {target} checklist entry "{identifier}" requires a sha256 revision')
+            if field_value(unit, "State") == "complete" and not is_archived_unit(root, unit):
+                expected = scope_digest if target == "implementation" else input_digest
+                if target != "external" and revision != expected:
+                    add_issue(issues, path, line, "DRL212", f'complete unit checklist entry "{identifier}" has stale revision; current={expected}')
+        if status in {"not_applicable", "waived"} and (is_none(evidence) or not valid_disposition(disposition)):
+            add_issue(issues, path, line, "DRL213", f'{status} checklist entry "{identifier}" requires evidence and disposition')
+    if field_value(unit, "State") in {"active", "paused", "blocked", "complete"} and not rows:
+        add_issue(issues, path, 1, "DRL214", f'{field_value(unit, "State")} unit "{unit.identifier}" requires checklist entries')
+    return identifiers, sources, len(rows)
+
+
+def validate_rounds(
+    root: Path,
+    unit: Unit,
+    round_number: int,
+    checklist_ids: set[str],
+    issues: list[Issue],
+) -> tuple[set[str], list[str], int]:
+    expected = set(range(1, round_number))
+    actual: set[int] = set()
+    for path in [*root.glob(f"TODOs-{unit.identifier}-round*.md"), *(root / "archive" / unit.identifier).glob(f"TODOs-{unit.identifier}-round*.md")]:
+        match = ROUND_NAME_PATTERN.fullmatch(path.name)
+        if match and match.group(1) == unit.identifier:
+            actual.add(int(match.group(2)))
+    for missing in sorted(expected - actual):
+        add_issue(issues, root / f"TODOs-{unit.identifier}-round{missing}.md", 1, "DRL300", f'missing round {missing} for unit "{unit.identifier}"')
+    for extra in sorted(actual - expected):
+        add_issue(issues, root / f"TODOs-{unit.identifier}-round{extra}.md", 1, "DRL301", f'unexpected round {extra} for unit "{unit.identifier}"')
+    identifiers: set[str] = set()
+    statuses: list[str] = []
+    count = 0
+    for number in sorted(actual & expected):
+        path = unit_file(root, unit, f"TODOs-{unit.identifier}-round{number}.md")
+        marker = f"<!-- dev-review-loop:round unit={unit.identifier} round={number} schema={SCHEMA} -->"
+        rows = parse_table(path, read_text(path).splitlines(), marker, ROUND_HEADER, issues, "DRL302")
+        if not rows:
+            add_issue(issues, path, 1, "DRL303", "review round must contain at least one finding")
+        local_ids: set[str] = set()
+        for cells, line in rows:
+            identifier, expected_value, actual_value, scope, evidence, checklist, light_check, status, resolution, disposition = cells
+            if not identifier or identifier in local_ids or identifier in identifiers:
+                add_issue(issues, path, line, "DRL304", f'duplicate or empty finding ID "{identifier}"')
+            local_ids.add(identifier)
+            identifiers.add(identifier)
+            if not all((expected_value, actual_value, scope, evidence)):
+                add_issue(issues, path, line, "DRL305", f'finding "{identifier}" has an empty required field')
+            if checklist not in checklist_ids:
+                add_issue(issues, path, line, "DRL306", f'finding "{identifier}" references unknown checklist ID "{checklist}"')
+            if HEAVY_CHECK_PATTERN.search(light_check):
+                add_issue(issues, path, line, "DRL307", f'finding "{identifier}" assigns a medium/heavy suite to execution; move it to CHECKLIST verification')
+            if status not in ITEM_STATUSES:
+                add_issue(issues, path, line, "DRL307", f'finding "{identifier}" has invalid status "{status}"')
+            if status == "resolved" and is_none(resolution):
+                add_issue(issues, path, line, "DRL308", f'resolved finding "{identifier}" requires resolution evidence')
+            if status == "ignored" and not valid_disposition(disposition):
+                add_issue(issues, path, line, "DRL309", f'ignored finding "{identifier}" requires explicit disposition evidence')
+            statuses.append(status)
+        count += 1
+    return identifiers, statuses, count
+
+
+def validate_files(root: Path, units: dict[str, Unit], issues: list[Issue]) -> None:
+    expected_inputs = {f"TODOs-{identifier}.md" for identifier in units}
+    expected_checklists = {f"CHECKLIST-{identifier}.md" for identifier in units}
+    for path in root.glob("TODOs-*.md"):
+        match = ROUND_NAME_PATTERN.fullmatch(path.name)
+        if match:
+            if match.group(1) not in units:
+                add_issue(issues, path, 1, "DRL500", "orphan review-round document")
+        elif path.name not in expected_inputs:
+            add_issue(issues, path, 1, "DRL501", "orphan unit input document")
+    for path in root.glob("CHECKLIST-*.md"):
+        if path.name not in expected_checklists:
+            add_issue(issues, path, 1, "DRL502", "orphan checklist document")
+    archive_root = root / "archive"
+    if archive_root.is_dir():
+        for archived in archive_root.iterdir():
+            if not archived.is_dir() or archived.name not in units:
+                add_issue(issues, archived, 1, "DRL504", "archive entry has no matching registered unit directory")
+    for identifier in units:
+        archived = root / "archive" / identifier
+        if archived.exists() and not archived.is_dir():
+            add_issue(issues, archived, 1, "DRL504", "archive entry must be a directory")
+            continue
+        if archived.is_dir():
+            allowed = {"ARCHIVE.md", f"TODOs-{identifier}.md", f"CHECKLIST-{identifier}.md"}
+            allowed.update(path.name for path in archived.glob(f"TODOs-{identifier}-round*.md"))
+            for path in archived.iterdir():
+                if path.is_file() and path.name not in allowed:
+                    add_issue(issues, path, 1, "DRL503", "unexpected file in archived unit")
+
+
+def archive_unit(root: Path, unit_id: str, partial: bool = False) -> int:
+    issues = check_project(root, emit=False)[3]
+    if issues and not partial:
+        print("project check must pass before archiving; use --partial to archive available unit documents", file=sys.stderr)
+        return 1
+    units = parse_registry(root, [])
+    unit = units.get(unit_id)
+    if unit is None or field_value(unit, "State") != "complete":
+        print(f'unit "{unit_id}" is missing or is not complete', file=sys.stderr)
+        return 1
+    round_number = int(field_value(unit, "Round"))
+    expected_rounds = [root / f"TODOs-{unit_id}-round{number}.md" for number in range(1, round_number)]
+    found_rounds = sorted(root.glob(f"TODOs-{unit_id}-round*.md"))
+    paths = [root / f"TODOs-{unit_id}.md", root / f"CHECKLIST-{unit_id}.md", *expected_rounds]
+    paths.extend(path for path in found_rounds if path not in paths)
+    target_dir = root / "archive" / unit_id
+    available = [source for source in paths if source.is_file()]
+    missing = [source.name for source in paths if not source.is_file()]
+    if not partial and missing:
+        print("missing unit documents: " + ", ".join(missing), file=sys.stderr)
+        return 1
+    if not available and not partial:
+        print(f'unit "{unit_id}" has no documents to archive', file=sys.stderr)
+        return 1
+    manifest = target_dir / "ARCHIVE.md"
+    if manifest.exists():
+        print(f"archive manifest already exists: {manifest}", file=sys.stderr)
+        return 1
+    for source in available:
+        if (target_dir / source.name).exists():
+            print(f"missing source or existing archive target: {source}", file=sys.stderr)
+            return 1
+    if partial and not available and not missing:
+        print(f'unit "{unit_id}" has no documents to archive', file=sys.stderr)
+        return 1
+    target_dir.mkdir(parents=True, exist_ok=True)
+    moved: list[Path] = []
+    if partial:
+        lines = [f"# Partial archive: {unit_id}", "", "Available documents were moved; the registry entry is retained.", "", "## Moved", *[f"- `{source.name}`" for source in available], "", "## Missing", *([f"- `{name}`" for name in missing] or ["- none"]), "", f"Project check issues at archive time: {len(issues)}.", ""]
+        try:
+            for source in available:
+                source.replace(target_dir / source.name)
+                moved.append(source)
+            atomic_write(manifest, "\n".join(lines))
+        except OSError:
+            for source in reversed(moved):
+                archived = target_dir / source.name
+                if archived.exists():
+                    try:
+                        archived.replace(source)
+                    except OSError:
+                        pass
+            try:
+                manifest.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                target_dir.rmdir()
+            except OSError:
+                pass
+            raise
+        print(f"Partially archived {unit_id}: moved={len(available)} missing={len(missing)} issues={len(issues)}")
+        return 0
+    for source in available:
+        source.replace(target_dir / source.name)
+    _, _, _, issues = check_project(root)
+    if issues:
+        for source in available:
+            archived = target_dir / source.name
+            if archived.exists():
+                archived.replace(source)
+        return 1
+    return 0
+
+
+def check_project(root: Path, unit_filter: str | None = None, emit: bool = True) -> tuple[int, int, int, list[Issue]]:
+    issues: list[Issue] = []
+    check_agents(root, issues)
+    units = parse_registry(root, issues)
+    if unit_filter is None:
+        decision_items = validate_decision_board(root, units, issues)
+    else:
+        todo_path = root / "TODOs.md"
+        todo_lines = read_text(todo_path).splitlines() if todo_path.is_file() else []
+        decision_lines = [index for index, line in enumerate(todo_lines) if line.strip() == DECISION_MARKER]
+        decision_rows = parse_table(todo_path, todo_lines[decision_lines[0]:], DECISION_MARKER, DECISION_HEADER, [], "DRL141") if len(decision_lines) == 1 else []
+        decision_items: dict[tuple[str, str], tuple[bool, int]] = {}
+        for cells, _ in decision_rows:
+            key = (cells[1], cells[2])
+            pending, resolved_failures = decision_items.get(key, (False, 0))
+            if cells[6] == "pending":
+                decision_items[key] = (True, max(resolved_failures, int(cells[3]) if cells[3].isdigit() else 0))
+            else:
+                decision_items[key] = (pending, max(resolved_failures, int(cells[3]) if cells[3].isdigit() else 0))
+    if unit_filter and unit_filter not in units:
+        add_issue(issues, root / "TODOs.md", 1, "DRL131", f'unknown unit "{unit_filter}"')
+    selected = {unit_filter} if unit_filter in units else set(units)
+    rounds, _, _, input_digests, scope_digests = validate_registry(root, units, issues, selected)
+    if unit_filter is None:
+        validate_files(root, units, issues)
+    task_count = 0
+    criteria_count = 0
+    round_count = 0
+    for identifier in selected:
+        unit = units[identifier]
+        task_ids, task_statuses, count = validate_input(root, unit, issues)
+        task_count += count
+        checklist_ids, sources, count = validate_checklist(
+            root,
+            unit,
+            issues,
+            input_digests.get(identifier, ""),
+            scope_digests.get(identifier, ""),
+            decision_items,
+        )
+        criteria_count += count
+        finding_ids: set[str] = set()
+        finding_statuses: list[str] = []
+        if identifier in rounds:
+            finding_ids, finding_statuses, count = validate_rounds(root, unit, rounds[identifier], checklist_ids, issues)
+            round_count += count
+        known_sources = task_ids | finding_ids
+        checklist_path = unit_file(root, unit, f"CHECKLIST-{identifier}.md")
+        for checklist_id, source, line in sources:
+            if source not in known_sources:
+                add_issue(issues, checklist_path, line, "DRL215", f'checklist entry "{checklist_id}" references unknown source "{source}"')
+        if field_value(unit, "State") == "pending" and any(status != "pending" for status in task_statuses + finding_statuses):
+            add_issue(issues, root / "TODOs.md", unit.line, "DRL136", f'pending unit "{identifier}" has started tasks or findings')
+        if field_value(unit, "Phase") == "verification" and any(status not in {"resolved", "ignored"} for status in task_statuses + finding_statuses):
+            add_issue(issues, root / "TODOs.md", unit.line, "DRL135", f'verification phase unit "{identifier}" has non-terminal execution tasks or findings')
+        if field_value(unit, "State") == "complete":
+            if any(status not in {"resolved", "ignored"} for status in task_statuses + finding_statuses):
+                add_issue(issues, root / "TODOs.md", unit.line, "DRL132", f'complete unit "{identifier}" has open tasks or findings')
+            checklist_lines = read_text(checklist_path).splitlines() if checklist_path.is_file() else []
+            marker = f"<!-- dev-review-loop:checklist unit={identifier} schema={SCHEMA} -->"
+            checklist_rows = parse_table(checklist_path, checklist_lines, marker, CHECKLIST_HEADER, [], "DRL201")
+            if any(cells[5] not in CHECKLIST_TERMINAL for cells, _ in checklist_rows):
+                add_issue(issues, checklist_path, 1, "DRL216", f'complete unit "{identifier}" has a non-terminal checklist entry')
+    issues.sort(key=lambda item: (str(item.path), item.line, item.code, item.message))
+    if emit:
+        for issue in issues:
+            try:
+                display_path = issue.path.relative_to(root)
+            except ValueError:
+                display_path = issue.path
+            print(f"{display_path}:{issue.line}: {issue.code} {issue.message}")
+        if issues:
+            suffix = "" if len(issues) == 1 else "s"
+            print(f"Found {len(issues)} error{suffix}.")
+        else:
+            label = f'Unit "{unit_filter}" diagnostic' if unit_filter else "Review-loop check"
+            print(f"{label} passed: {len(selected)} units, {task_count} tasks, {criteria_count} criteria, {round_count} review rounds.")
+    return len(selected), criteria_count, round_count, issues
+
+
+def has_current_rules(path: Path) -> bool:
+    return path.is_file() and RULES_START in read_text(path) and RULES_END in read_text(path)
+
+
+def backup_generated(path: Path, root: Path) -> bool:
+    backup_dir = root / ".dev-review-loop" / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    backup = backup_dir / f"{path.stem}.old{path.suffix}"
+    content = read_text(path)
+    if backup.exists() and read_text(backup) != content:
+        print(f"Initialization refused: backup conflict at {backup}", file=sys.stderr)
+        return False
+    if not backup.exists():
+        atomic_write(backup, content)
+    return True
+
+
+def initialize_project(root: Path) -> int:
+    agents_path = root / "AGENTS.md"
+    registry_path = root / "TODOs.md"
+    if agents_path.is_file() and re.search(r"dev-review-loop:rules:start schema=[1-5]", read_text(agents_path)):
+        print("Initialization refused: older schema requires $dev-review-loop --migrate <project-path>.", file=sys.stderr)
+        return 1
+    managed = has_current_rules(agents_path)
+    conflicts: list[Path] = []
+    if not managed:
+        candidates = [agents_path, registry_path, *root.glob("TODOs-*.md"), *root.glob("CHECKLIST-*.md")]
+        conflicts = sorted({path for path in candidates if path.exists()})
+    if conflicts:
+        print("Initialization refused: unmanaged review-loop files already exist:", file=sys.stderr)
+        for path in conflicts:
+            print(f"  {path}", file=sys.stderr)
+        print("Use $dev-review-loop --migrate <project-path> for semantic migration.", file=sys.stderr)
+        return 1
+    if managed:
+        text = read_text(agents_path)
+        start = text.index(RULES_START)
+        end = text.index(RULES_END, start) + len(RULES_END)
+        updated = f"{text[:start]}{managed_rules()}{text[end:]}"
+        if updated != text:
+            if not backup_generated(agents_path, root):
+                return 1
+            atomic_write(agents_path, updated)
+        registry_text = read_text(registry_path)
+        if DECISION_MARKER not in registry_text:
+            if not backup_generated(registry_path, root):
+                return 1
+            atomic_write(registry_path, registry_text.rstrip() + "\n\n## Human Decisions\n\n" + DECISION_MARKER + "\n| ID | Unit | Checklist | Failures | Question | Evidence | Status |\n| --- | --- | --- | --- | --- | --- | --- |\n")
+    else:
+        registry = f"# Review Loop Registry\n\n{REGISTRY_MARKER}\n\nNo units are registered.\n\n## Human Decisions\n\n{DECISION_MARKER}\n| ID | Unit | Checklist | Failures | Question | Evidence | Status |\n| --- | --- | --- | --- | --- | --- | --- |\n"
+        atomic_write(agents_path, f"{managed_rules()}\n")
+        atomic_write(registry_path, registry)
+    if check_project(root)[3]:
+        return 1
+    register_project(root)
+    return 0
+
+
+def project_state(units: list[Unit]) -> str:
+    if not units:
+        return "empty"
+    if all(field_value(unit, "State") in {"complete", "deferred"} for unit in units):
+        return "complete"
+    if any(field_value(unit, "State") == "blocked" for unit in units):
+        return "blocked"
+    return "open"
+
+
+def unit_status_counts(root: Path, unit: Unit) -> tuple[dict[str, int], dict[str, int]]:
+    todo_counts = {status: 0 for status in sorted(ITEM_STATUSES)}
+    checklist_counts = {status: 0 for status in sorted(CHECKLIST_STATUSES)}
+    input_path = unit_file(root, unit, f"TODOs-{unit.identifier}.md")
+    input_marker = f"<!-- dev-review-loop:input unit={unit.identifier} schema={SCHEMA} -->"
+    input_rows = parse_table(input_path, read_text(input_path).splitlines(), input_marker, INPUT_HEADER, [], "DRL401")
+    for cells, _ in input_rows:
+        if cells[3] in todo_counts:
+            todo_counts[cells[3]] += 1
+    round_number = int(field_value(unit, "Round"))
+    for number in range(1, round_number):
+        round_path = unit_file(root, unit, f"TODOs-{unit.identifier}-round{number}.md")
+        round_marker = f"<!-- dev-review-loop:round unit={unit.identifier} round={number} schema={SCHEMA} -->"
+        round_rows = parse_table(round_path, read_text(round_path).splitlines(), round_marker, ROUND_HEADER, [], "DRL302")
+        for cells, _ in round_rows:
+            if cells[7] in todo_counts:
+                todo_counts[cells[7]] += 1
+    checklist_path = unit_file(root, unit, f"CHECKLIST-{unit.identifier}.md")
+    checklist_marker = f"<!-- dev-review-loop:checklist unit={unit.identifier} schema={SCHEMA} -->"
+    checklist_rows = parse_table(
+        checklist_path,
+        read_text(checklist_path).splitlines(),
+        checklist_marker,
+        CHECKLIST_HEADER,
+        [],
+        "DRL201",
+    )
+    for cells, _ in checklist_rows:
+        if cells[5] in checklist_counts:
+            checklist_counts[cells[5]] += 1
+    return todo_counts, checklist_counts
+
+
+def format_counts(counts: dict[str, int], order: tuple[str, ...]) -> str:
+    return ", ".join(f"{status}={counts[status]}" for status in order)
+
+
+def print_units(root: Path, mode: str, unit_identifier: str | None = None) -> int:
+    diagnostic_unit = unit_identifier if mode == "status" else None
+    _, _, _, issues = check_project(root, diagnostic_unit, emit=False)
+    decision_gate = bool(issues) and all(item.code == "DRL146" for item in issues)
+    if issues and not decision_gate:
+        check_project(root, diagnostic_unit)
+        return 1
+    if decision_gate:
+        check_project(root, diagnostic_unit)
+    units = parse_registry(root, [])
+    if mode == "status":
+        all_units = list(units.values())
+        if unit_identifier:
+            if unit_identifier not in units:
+                print(f'dev-review-loop: unknown unit "{unit_identifier}"', file=sys.stderr)
+                return 1
+            selected = [units[unit_identifier]]
+        else:
+            selected = all_units
+        print(f"Review-loop project state: {project_state(all_units)}")
+        decision_lines = read_text(root / "TODOs.md").splitlines()
+        decision_rows = parse_table(root / "TODOs.md", decision_lines[decision_lines.index(DECISION_MARKER):], DECISION_MARKER, DECISION_HEADER, [], "DRL141")
+        pending_decisions = sum(cells[6] == "pending" for cells, _ in decision_rows)
+        print(f"Human decisions: pending={pending_decisions}")
+    elif mode == "pause":
+        selected = [unit for unit in units.values() if field_value(unit, "State") == "active"]
+    else:
+        selected = [unit for unit in units.values() if field_value(unit, "State") == "paused"]
+    if unit_identifier is None or mode == "status":
+        print(f"Review-loop {mode} units:")
+        for unit in selected:
+            input_digest = digest_specs(root, json.loads(field_value(unit, "Authoritative inputs")))
+            scope_digest = digest_specs(root, json.loads(field_value(unit, "Implementation scope")))
+            print(f"- {unit.identifier}: state={field_value(unit, 'State')}, round={field_value(unit, 'Round')}, input={field_value(unit, 'Current input')}, input_revision={input_digest}, scope_revision={scope_digest}")
+            if mode == "status":
+                todo_counts, checklist_counts = unit_status_counts(root, unit)
+                print(f"  TODO: {format_counts(todo_counts, ('pending', 'in_progress', 'blocked', 'resolved', 'ignored'))}")
+                print(f"  CHECKLIST: {format_counts(checklist_counts, ('pending', 'pass', 'fail', 'blocked', 'not_applicable', 'waived'))}")
+        if not selected:
+            print("- none")
+        return 1 if decision_gate else 0
+    matches = [unit for unit in selected if unit.identifier == unit_identifier]
+    if not matches:
+        print(f'dev-review-loop: unit "{unit_identifier}" is not eligible for --{mode}', file=sys.stderr)
+        return 1
+    target = matches[0]
+    path = root / "TODOs.md"
+    lines = read_text(path).splitlines()
+    new_state = "paused" if mode == "pause" else "active"
+    lines[field_line(target, "State") - 1] = f"- State: `{new_state}`"
+    atomic_write(path, "\n".join(lines) + "\n")
+    print(f'{unit_identifier}: {field_value(target, "State")} -> {new_state}')
+    return 1 if check_project(root)[3] else 0
+
+
+def review_handoff_snapshot(root: Path, unit_id: str, verification_phase: bool = False) -> tuple[dict[str, object] | None, list[str]]:
+    errors: list[str] = []
+    _, _, _, project_issues = check_project(root, unit_id, emit=False)
+    if project_issues:
+        return None, [f"project check failed: {item.code} {item.message}" for item in project_issues]
+    units = parse_registry(root, [])
+    unit = units.get(unit_id)
+    if unit is None:
+        return None, [f"unknown unit: {unit_id}"]
+    if field_value(unit, "State") not in ({"active", "complete"} if verification_phase else {"active"}):
+        errors.append("unit state is not eligible for this handoff phase")
+    expected_phase = "verification" if verification_phase else "execution"
+    if field_value(unit, "Phase") != expected_phase:
+        errors.append(f"unit phase must be {expected_phase}")
+    dependencies_value = dependencies(unit)
+    incomplete = [identifier for identifier in dependencies_value if identifier not in units or not dependency_satisfied(units[identifier])]
+    if incomplete:
+        errors.append("incomplete dependencies: " + ", ".join(incomplete))
+    scopes = json.loads(field_value(unit, "Implementation scope"))
+    input_path = root / field_value(unit, "Current input")
+    if field_value(unit, "Round") == "1":
+        input_marker = f"<!-- dev-review-loop:input unit={unit_id} schema={SCHEMA} -->"
+        input_rows = parse_table(input_path, read_text(input_path).splitlines(), input_marker, INPUT_HEADER, [], "DRL401")
+        execution_checks = list(dict.fromkeys(clean_value(cells[2]) for cells, _ in input_rows))
+    else:
+        round_number = int(field_value(unit, "Round")) - 1
+        round_marker = f"<!-- dev-review-loop:round unit={unit_id} round={round_number} schema={SCHEMA} -->"
+        input_rows = parse_table(input_path, read_text(input_path).splitlines(), round_marker, ROUND_HEADER, [], "DRL301")
+        execution_checks = list(dict.fromkeys(clean_value(cells[6]) for cells, _ in input_rows))
+    checklist_path = root / f"CHECKLIST-{unit_id}.md"
+    marker = f"<!-- dev-review-loop:checklist unit={unit_id} schema={SCHEMA} -->"
+    checklist_rows = parse_table(checklist_path, read_text(checklist_path).splitlines(), marker, CHECKLIST_HEADER, [], "DRL201")
+    criteria = list(dict.fromkeys(clean_value(cells[2]) for cells, _ in checklist_rows))
+    verification_checks = list(dict.fromkeys(clean_value(cells[3]) for cells, _ in checklist_rows))
+    blockers = [] if is_none(field_value(unit, "Blockers")) else [field_value(unit, "Blockers")]
+    head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], check=False, capture_output=True, text=True)
+    base_commit = head.stdout.strip() if head.returncode == 0 else ""
+    if not base_commit:
+        errors.append("project requires a base Git commit before handoff")
+    snapshot: dict[str, object] = {
+        "project_path": str(root.resolve()),
+        "implementation_path": str(root.resolve()),
+        "task_id": unit_id,
+        "delivery_id": "none",
+        "stage_id": f"round-{field_value(unit, 'Round')}",
+        "task_state": field_value(unit, "State"),
+        "phase": "execution",
+        "test_tier": "light",
+        "deployment_mode": field_value(unit, "Deployment mode"),
+        "priority": "none",
+        "input_revision": {"authoritative_inputs": field_value(unit, "Input revision")},
+        "implementation_scope": scopes,
+        "dependencies": dependencies_value,
+        "blockers": blockers,
+        "required_checks": execution_checks or ["lightweight source inspection"],
+        "acceptance_criteria": criteria,
+        "verification_checks": verification_checks,
+        "base_commit": base_commit,
+    }
+    return snapshot, errors
+
+
+def review_paths_within_scope(paths: list[str], scope: list[str]) -> bool:
+    roots = path_scopes(scope)
+    return bool(roots) and all(any(PurePosixPath(path) == root or root in PurePosixPath(path).parents for root in roots) for path in paths)
+
+
+def review_commit_range(root: Path, base: str, commit: str, scope: list[str]) -> list[str] | None:
+    if not re.fullmatch(r"[0-9a-f]{7,40}", base) or not re.fullmatch(r"[0-9a-f]{7,40}", commit):
+        return None
+    for ancestor, descendant in ((base, commit), (commit, "HEAD")):
+        if subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", ancestor, descendant], check=False, capture_output=True).returncode:
+            return None
+    result = subprocess.run(["git", "-C", str(root), "diff", "--name-only", f"{base}..{commit}"], check=False, capture_output=True, text=True)
+    files = sorted(line for line in result.stdout.splitlines() if line)
+    paths = [value[5:] for value in scope if value.startswith("path:")]
+    if result.returncode or not files or not review_paths_within_scope(files, scope):
+        return None
+    if subprocess.run(["git", "-C", str(root), "diff", "--quiet", commit, "--", *paths], check=False).returncode:
+        return None
+    untracked = subprocess.run(["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "--", *paths], check=False, capture_output=True, text=True)
+    return files if untracked.returncode == 0 and not untracked.stdout.strip() else None
+
+
+def review_handoff_errors(root: Path, record: dict[str, object], duplicates: dict[str, list[str]], require_anchor: bool = True) -> list[str]:
+    verification, receipt_errors = load_verification(root, record)
+    errors = receipt_errors + validate_contract(record, "dev-review-loop", verification)
+    if require_anchor:
+        errors.extend(handoff_anchor_errors(root, record, verification))
+    unit_id = record.get("task_id")
+    if not isinstance(unit_id, str):
+        return errors
+    snapshot, snapshot_errors = review_handoff_snapshot(root, unit_id, record.get("handoff_state") == "verified")
+    errors.extend(snapshot_errors)
+    if snapshot:
+        authority_keys = ["project_path", "implementation_path", "task_id", "delivery_id", "stage_id", "task_state", "phase", "test_tier", "deployment_mode", "priority", "input_revision", "implementation_scope", "dependencies", "blockers", "required_checks", "acceptance_criteria", "verification_checks"]
+        if record.get("handoff_state") == "verified":
+            authority_keys.remove("task_state")
+        for key in authority_keys:
+            if record.get(key) != snapshot[key]:
+                errors.append(f"expired: {key} differs from current authority")
+    if unit_id in duplicates:
+        errors.append("conflict: multiple active handoffs: " + ", ".join(duplicates[unit_id]))
+    if record.get("handoff_state") in {"conflict", "expired", "blocked"}:
+        errors.append(f"handoff state {record.get('handoff_state')} is not executable")
+    returned = record.get("return")
+    if record.get("handoff_state") in {"returned", "verified"}:
+        if not isinstance(returned, dict):
+            errors.append("returned handoff requires return evidence")
+        elif snapshot:
+            changed = returned.get("changed_files")
+            if not isinstance(changed, list) or any(not isinstance(path, str) for path in changed) or not review_paths_within_scope(changed, list(snapshot["implementation_scope"])):
+                errors.append("changed_files exceed implementation scope")
+            expected_digest = digest_specs(root, list(snapshot["implementation_scope"]))
+            if returned.get("implementation_scope_digest") != expected_digest:
+                errors.append("implementation scope digest drifted")
+            commit = returned.get("implementation_commit")
+            actual_files = review_commit_range(root, str(record.get("base_commit", "")), commit, list(snapshot["implementation_scope"])) if isinstance(commit, str) else None
+            if actual_files is None:
+                errors.append("implementation commit range is empty, unreachable, stale, or outside scope")
+            elif not isinstance(changed, list) or sorted(changed) != actual_files:
+                errors.append("changed_files differ from the Git commit range")
+            if returned.get("findings"):
+                errors.append("returned evidence contains findings")
+            todo_counts, checklist_counts = unit_status_counts(root, parse_registry(root, [])[unit_id])
+            if any(todo_counts[state] for state in ("pending", "in_progress", "blocked")):
+                errors.append("open tasks or findings prevent accepting the execution return")
+            if record.get("handoff_state") == "verified" and any(checklist_counts[state] for state in ("pending", "fail", "blocked")):
+                errors.append("open checklist entries prevent verification")
+    return errors
+
+
+def handoff_command(root: Path, mode: str, unit_id: str | None = None) -> int:
+    records, load_errors = load_handoffs(root)
+    duplicates = duplicate_active(records)
+    if mode == "status":
+        unhealthy = bool(load_errors)
+        for error in load_errors:
+            print(error)
+        if not records:
+            print("Review-loop handoffs: none")
+        for record in records:
+            errors = review_handoff_errors(root, record, duplicates)
+            unhealthy = unhealthy or bool(errors)
+            verification, receipt_errors = load_verification(root, record)
+            contract_errors = receipt_errors + validate_contract(record, "dev-review-loop", verification)
+            effective = "invalid" if contract_errors else "conflict" if any(item.startswith("conflict:") for item in errors) else "expired" if any(item.startswith("expired:") for item in errors) else "invalid" if errors else record.get("handoff_state")
+            print(f"- {record.get('handoff_id', 'unknown')}: unit={record.get('task_id', 'unknown')}, state={record.get('handoff_state', 'invalid')}, effective={effective}")
+        return 1 if unhealthy else 0
+    if not unit_id:
+        print(f"dev-review-loop: --handoff-{mode} requires --unit", file=sys.stderr)
+        return 2
+    selected = select_task(records, unit_id)
+    active_selected = [record for record in selected if record.get("handoff_state") in ACTIVE_STATES]
+    if active_selected:
+        selected = active_selected
+    elif selected:
+        selected = [max(selected, key=lambda record: str(record.get("issued_at", "")))]
+    if len(selected) != 1:
+        print(f"dev-review-loop: expected exactly one handoff for unit {unit_id}; found {len(selected)}", file=sys.stderr)
+        return 1
+    errors = load_errors + review_handoff_errors(root, selected[0], duplicates)
+    if errors:
+        for error in errors:
+            print(f"handoff: {error}", file=sys.stderr)
+        return 1
+    if mode == "export":
+        print(json.dumps(public_record(selected[0]), indent=2, sort_keys=True))
+    else:
+        print(f"Handoff check passed: {selected[0]['handoff_id']} unit={unit_id}")
+    return 0
+
+
+def doctor(root: Path | None) -> int:
+    skill_root = Path(__file__).resolve().parents[1]
+    required = ["SKILL.md", "README.md", "usage.md", "cli.md", "agents/openai.yaml", "docs/AGENTS-REVIEW-LOOP.md", "references/agent-contracts.md", "references/project-format.md", "scripts/dev-review-loop", "scripts/dev-review-loop.cmd", "scripts/handoff_contract.py"]
+    errors = [f"missing package file: {name}" for name in required if not (skill_root / name).is_file()]
+    help_text = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--help"], check=False, capture_output=True, text=True).stdout
+    documents = {name: read_text(skill_root / name) for name in ("README.md", "SKILL.md", "usage.md", "cli.md") if (skill_root / name).is_file()}
+    all_docs = "\n".join(documents.values())
+    for flag in ("--init", "--check", "--status", "--pause", "--resume", "--archive", "--list-projects", "--handoff-status", "--handoff-seal", "--handoff-check", "--handoff-export", "--doctor", "--unit", "--partial"):
+        if flag not in help_text or flag not in all_docs:
+            errors.append(f"mode documentation mismatch: {flag}")
+    session_modes = documents.get("README.md", "").partition("## Agent 会话调用")[2].partition("## CLI 调用")[0]
+    if "--archive" not in session_modes or "--archive" not in documents.get("usage.md", ""):
+        errors.append("session archive mode is missing from README.md or usage.md")
+    for source in (Path(__file__).resolve(), Path(__file__).with_name("handoff_contract.py")):
+        try:
+            compile(read_text(source), str(source), "exec")
+        except SyntaxError as error:
+            errors.append(f"Python compilation failed: {error}")
+    if os.environ.get("DEV_SKILL_DOCTOR_CHILD") != "1":
+        environment = os.environ.copy(); environment["DEV_SKILL_DOCTOR_CHILD"] = "1"; environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        tests = subprocess.run([sys.executable, "-m", "unittest", "scripts/tests/test_dev_review_loop.py"], cwd=skill_root, env=environment, check=False, capture_output=True, text=True)
+        if tests.returncode:
+            errors.append("unit tests failed")
+    registered: list[Path] = []
+    for entry in load_project_registry():
+        if detect_project_schema(Path(entry["path"])) == "unavailable":
+            errors.append(f"stale/unavailable registry entry: {entry['path']}")
+        else:
+            registered.append(Path(entry["path"]))
+    targets = [root] if root else registered
+    for target in targets:
+        _, _, _, project_errors = check_project(target, emit=False)
+        errors.extend(f"project: {item.code} {item.message}" for item in project_errors)
+        records, handoff_load_errors = load_handoffs(target)
+        errors.extend(handoff_load_errors)
+        duplicates = duplicate_active(records)
+        errors.extend(f"handoff conflict for {unit}: {', '.join(ids)}" for unit, ids in duplicates.items())
+        for record in records:
+            errors.extend(f"handoff {record.get('handoff_id', 'unknown')}: {item}" for item in review_handoff_errors(target, record, duplicates))
+    for error in errors:
+        print(f"ERROR: {error}")
+    print(f"Doctor {'failed' if errors else 'passed'}: dev-review-loop ({len(errors)} issues)")
+    return 1 if errors else 0
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    epilog = (
+        "Examples (常用示例):\n"
+        "  dev-review-loop --init /path/to/project                 # 初始化项目工作流骨架\n"
+        "  dev-review-loop --list-projects                         # 列出已注册项目\n"
+        "  dev-review-loop --check /path/to/project                # 校验工作流与账本一致性\n"
+        "  dev-review-loop --status /path/to/project --unit u1     # 查看指定 unit 评审状态\n"
+        "  dev-review-loop --handoff-seal /path/to/project --unit u1 # 封装单元交接包\n"
+        "  dev-review-loop --doctor /path/to/project               # 诊断环境与项目状态\n"
+    )
+    parser = argparse.ArgumentParser(
+        prog="dev-review-loop",
+        description="dev-review-loop 研发评审循环工作流管理工具（初始化、校验、状态控制、交接封存与诊断）。",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--init", metavar="PROJECT_PATH", dest="init_path", help="初始化项目 dev-review-loop 工作流目录")
+    mode.add_argument("--check", metavar="PROJECT_PATH", dest="check_path", help="校验项目规范与状态文件（可配 --unit）")
+    mode.add_argument("--status", metavar="PROJECT_PATH", dest="status_path", help="查看项目或指定单元当前状态（可配 --unit）")
+    mode.add_argument("--pause", metavar="PROJECT_PATH", dest="pause_path", help="列出可暂停单元，或配合 --unit 将指定单元状态改为 paused")
+    mode.add_argument("--resume", metavar="PROJECT_PATH", dest="resume_path", help="列出可恢复单元，或配合 --unit 将指定单元状态改为 active")
+    mode.add_argument("--archive", metavar="PROJECT_PATH", dest="archive_path", help="归档已完成单元文档（须配合 --unit）")
+    mode.add_argument("--list-projects", action="store_true", dest="list_projects", help="列出所有已注册的 dev-review-loop 项目")
+    mode.add_argument("--handoff-status", metavar="PROJECT_PATH", dest="handoff_status_path", help="查看项目交接状态")
+    mode.add_argument("--handoff-seal", metavar="PROJECT_PATH", dest="handoff_seal_path", help="封存指定单元交接清单（须配合 --unit）")
+    mode.add_argument("--handoff-check", metavar="PROJECT_PATH", dest="handoff_check_path", help="校验指定单元交接完整性（须配合 --unit）")
+    mode.add_argument("--handoff-export", metavar="PROJECT_PATH", dest="handoff_export_path", help="导出指定单元交接包（须配合 --unit）")
+    mode.add_argument("--doctor", nargs="?", const="", metavar="PROJECT_PATH", dest="doctor_path", help="执行环境与可选项目的健康诊断")
+    parser.add_argument("--unit", metavar="UNIT_ID", help="指定目标单元 ID（用于 --check/--status/--pause/--resume/--archive/--handoff-*）")
+    parser.add_argument("--partial", action="store_true", help="即使项目校验报错或缺少部分文档也强制归档现有单元文件（须配合 --archive）")
+    args = parser.parse_args(argv)
+    args.parser = parser
+    if args.unit and not (args.check_path or args.status_path or args.pause_path or args.resume_path or args.archive_path or args.handoff_seal_path or args.handoff_check_path or args.handoff_export_path):
+        parser.error("--unit requires a unit-aware mode")
+    if args.partial and not args.archive_path:
+        parser.error("--partial requires --archive")
+    if (args.handoff_seal_path or args.handoff_check_path or args.handoff_export_path) and not args.unit:
+        parser.error("--handoff-seal, --handoff-check and --handoff-export require --unit")
+    return args
+
+
+def resolve_root(raw_path: str) -> Path:
+    root = Path(raw_path).expanduser().resolve()
+    if not root.exists():
+        raise ValueError(f"project path does not exist: {root}")
+    if not root.is_dir():
+        raise ValueError(f"project path is not a directory: {root}")
+    return root
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        if args.doctor_path is not None:
+            return doctor(resolve_root(args.doctor_path) if args.doctor_path else None)
+        if not any((args.init_path, args.check_path, args.status_path, args.pause_path, args.resume_path, args.archive_path, args.list_projects, args.handoff_status_path, args.handoff_seal_path, args.handoff_check_path, args.handoff_export_path)):
+            args.parser.print_help()
+            return 0
+        if args.list_projects:
+            return list_projects()
+        if args.init_path:
+            return initialize_project(resolve_root(args.init_path))
+        if args.check_path:
+            return 1 if check_project(resolve_root(args.check_path), args.unit)[3] else 0
+        if args.status_path:
+            return print_units(resolve_root(args.status_path), "status", args.unit)
+        if args.archive_path:
+            if not args.unit:
+                args.parser.error("--archive requires --unit")
+            return archive_unit(resolve_root(args.archive_path), args.unit, args.partial)
+        if args.handoff_status_path:
+            return handoff_command(resolve_root(args.handoff_status_path), "status")
+        if args.handoff_seal_path:
+            return seal_handoff(resolve_root(args.handoff_seal_path), args.unit)
+        if args.handoff_check_path:
+            return handoff_command(resolve_root(args.handoff_check_path), "check", args.unit)
+        if args.handoff_export_path:
+            return handoff_command(resolve_root(args.handoff_export_path), "export", args.unit)
+        if args.pause_path:
+            return print_units(resolve_root(args.pause_path), "pause", args.unit)
+        return print_units(resolve_root(args.resume_path), "resume", args.unit)
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as error:
+        print(f"dev-review-loop: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

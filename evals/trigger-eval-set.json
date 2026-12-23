@@ -1,0 +1,20 @@
+[
+  {"query": "初始化一个由 TODOs.md 治理的 schema 6 review-loop 项目", "should_trigger": true},
+  {"query": "$dev-review-loop --run --unit auth", "should_trigger": true},
+  {"query": "检查所有 TODOs-xxx 单元的审查状态", "should_trigger": true},
+  {"query": "Start a new review-loop unit named payments from requirements.md and run round 1", "should_trigger": true},
+  {"query": "把旧版 schema 4 的 TODOs.md 循环项目迁移到 schema 6", "should_trigger": true},
+  {"query": "暂停 auth 单元，先集中跑 billing 单元的独立评审", "should_trigger": true},
+  {"query": "Resume the paused search unit and reconcile its scope digests", "should_trigger": true},
+  {"query": "把已完成的单元 report 局部归档到 archive/ 并生成 ARCHIVE.md 清单", "should_trigger": true},
+  {"query": "检查并导出单元 checkout 的 handoff 记录，确认有没有漂移", "should_trigger": true},
+  {"query": "Run $dev-review-loop --doctor to check DRL rules, registry, and handoff state", "should_trigger": true},
+  {"query": "做一个单轮 quick-test 快速验证，不需要多轮审查", "should_trigger": false},
+  {"query": "初始化一个规格仓库与实现仓库分离的 MVP spec 工作区", "should_trigger": false},
+  {"query": "查看 helper 全局能力菜单", "should_trigger": false},
+  {"query": "用 md-review 给这份 TDD 技术设计文档打分", "should_trigger": false},
+  {"query": "直接帮我审查最近三个 commit 的代码改动", "should_trigger": false},
+  {"query": "Fix the failing TypeScript build error in apps/web", "should_trigger": false},
+  {"query": "整理一下这个项目的 README 并去掉 AI 腔", "should_trigger": false},
+  {"query": "Run the Docker Compose stack locally and take screenshots", "should_trigger": false}
+]

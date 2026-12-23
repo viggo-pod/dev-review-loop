@@ -1,0 +1,4 @@
+interface:
+  display_name: "Dev Review Loop"
+  short_description: "Initialize, list, start, run, migrate, and inspect independent TODO review loops"
+  default_prompt: "Use $dev-review-loop with no mode flag and explain its available modes and invocation syntax."
