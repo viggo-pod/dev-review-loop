@@ -3,7 +3,7 @@ name: dev-review-loop
 description: Initialize, list, start, run, migrate, check, inspect, pause, resume, or orchestrate project work governed by a global TODOs.md and independent TODOs-xxx review loops; the main session owns state while execution, review, and verification agents report scoped results.
 license: MIT
 metadata:
-  author: viggo-pod
+  author: cycliclab
   category: workflow-orchestration
   tags: [ReviewLoop, TODO, Schema6, Orchestration]
 ---

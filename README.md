@@ -5,8 +5,8 @@
 Schema 6 project orchestrator governed by a global `TODOs.md` registry and independent `TODOs-<unit>` review loops.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
-[![CI](https://github.com/viggo-pod/dev-review-loop/actions/workflows/ci.yml/badge.svg)](https://github.com/viggo-pod/dev-review-loop/actions/workflows/ci.yml)
-[![Skills](https://skills.sh/b/viggo-pod/dev-review-loop)](https://www.skills.sh/viggo-pod/dev-review-loop/dev-review-loop)
+[![CI](https://github.com/cycliclab/dev-review-loop/actions/workflows/ci.yml/badge.svg)](https://github.com/cycliclab/dev-review-loop/actions/workflows/ci.yml)
+[![Skills](https://skills.sh/b/cycliclab/dev-review-loop)](https://www.skills.sh/cycliclab/dev-review-loop/dev-review-loop)
 [![Python 3](https://img.shields.io/badge/python-3.9%2B-blue.svg)](skills/dev-review-loop/scripts/dev-review-loop)
 
 **[English](README.md) · [简体中文](README-zh.md)**
@@ -30,7 +30,7 @@ Schema 6 project orchestrator governed by a global `TODOs.md` registry and indep
 
 ```bash
 # Via skills CLI
-npx skills add viggo-pod/dev-review-loop
+npx skills add cycliclab/dev-review-loop
 
 # Or copy manually
 cp -r skills/dev-review-loop ~/.agents/skills/
